@@ -27,6 +27,7 @@ Version: 10/26/2020
 
 """
 
+import os
 import rclpy
 import rclpy.node
 from rclpy.qos import qos_profile_sensor_data
@@ -35,7 +36,7 @@ import numpy as np
 import cv2
 import tf_transformations
 from sensor_msgs.msg import CameraInfo
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, CompressedImage
 from geometry_msgs.msg import PoseArray, Pose
 from ros2_aruco_interfaces.msg import ArucoMarkers
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
@@ -44,6 +45,7 @@ from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 class ArucoNode(rclpy.node.Node):
     def __init__(self):
         super().__init__("aruco_node")
+        self._detect_count = 0
 
         # Declare and read parameters
         self.declare_parameter(
@@ -91,6 +93,15 @@ class ArucoNode(rclpy.node.Node):
             ),
         )
 
+        self.declare_parameter(
+            name="snapshot_dir",
+            value="/ros2_ws/aruco_captures",
+            descriptor=ParameterDescriptor(
+                type=ParameterType.PARAMETER_STRING,
+                description="Directory to save annotated frames on detection.",
+            ),
+        )
+
         self.marker_size = (
             self.get_parameter("marker_size").get_parameter_value().double_value
         )
@@ -132,22 +143,46 @@ class ArucoNode(rclpy.node.Node):
             CameraInfo, info_topic, self.info_callback, qos_profile_sensor_data
         )
 
+        # Subscribe to regular Image topic (not compressed)
         self.create_subscription(
             Image, image_topic, self.image_callback, qos_profile_sensor_data
         )
 
-        # Set up publishers
-        self.poses_pub = self.create_publisher(PoseArray, "aruco_poses", 10)
-        self.markers_pub = self.create_publisher(ArucoMarkers, "aruco_markers", 10)
+        # Set up publishers — use sensor QoS (best-effort) for image/pose streams
+        self.poses_pub = self.create_publisher(PoseArray, "aruco_poses", qos_profile_sensor_data)
+        self.markers_pub = self.create_publisher(ArucoMarkers, "aruco_markers", qos_profile_sensor_data)
+        self.debug_image_pub = self.create_publisher(Image, "aruco_debug_image", qos_profile_sensor_data)
 
         # Set up fields for camera parameters
         self.info_msg = None
         self.intrinsic_mat = None
         self.distortion = None
 
-        self.aruco_dictionary = cv2.aruco.Dictionary_get(dictionary_id)
-        self.aruco_parameters = cv2.aruco.DetectorParameters_create()
+        # OpenCV ArUco setup - compatible with both old and new API
+        self.aruco_dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
+
+        # Check for new vs old OpenCV ArUco API
+        if hasattr(cv2.aruco, 'DetectorParameters'):
+            # OpenCV 4.7+ API
+            self.aruco_parameters = cv2.aruco.DetectorParameters()
+            self.detector = cv2.aruco.ArucoDetector(self.aruco_dictionary, self.aruco_parameters)
+            self.use_new_api = True
+        else:
+            # Older OpenCV API
+            self.aruco_parameters = cv2.aruco.DetectorParameters_create()
+            self.detector = None
+            self.use_new_api = False
+
         self.bridge = CvBridge()
+
+        # Snapshot-on-detect setup
+        self._snapshot_dir = (
+            self.get_parameter("snapshot_dir").get_parameter_value().string_value
+        )
+        if self._snapshot_dir:
+            os.makedirs(self._snapshot_dir, exist_ok=True)
+            self.get_logger().info(f"Snapshots will be saved to: {self._snapshot_dir}")
+        self._snapshot_count = 0
 
     def info_callback(self, info_msg):
         self.info_msg = info_msg
@@ -156,12 +191,15 @@ class ArucoNode(rclpy.node.Node):
         # Assume that camera parameters will remain the same...
         self.destroy_subscription(self.info_sub)
 
-    def image_callback(self, img_msg):
+    def image_callback(self, img_msg: Image):
         if self.info_msg is None:
             self.get_logger().warn("No camera info has been received!")
             return
 
+        # Convert ROS Image to OpenCV
         cv_image = self.bridge.imgmsg_to_cv2(img_msg, desired_encoding="mono8")
+        cv_color = cv2.cvtColor(cv_image, cv2.COLOR_GRAY2BGR)
+
         markers = ArucoMarkers()
         pose_array = PoseArray()
         if self.camera_frame == "":
@@ -174,18 +212,27 @@ class ArucoNode(rclpy.node.Node):
         markers.header.stamp = img_msg.header.stamp
         pose_array.header.stamp = img_msg.header.stamp
 
-        corners, marker_ids, rejected = cv2.aruco.detectMarkers(
-            cv_image, self.aruco_dictionary, parameters=self.aruco_parameters
-        )
+        # Detect markers - use appropriate API based on OpenCV version
+        if self.use_new_api:
+            corners, marker_ids, rejected = self.detector.detectMarkers(cv_image)
+        else:
+            corners, marker_ids, rejected = cv2.aruco.detectMarkers(
+                cv_image, self.aruco_dictionary, parameters=self.aruco_parameters
+            )
+        
         if marker_ids is not None:
-            if cv2.__version__ > "4.0.0":
-                rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
-                    corners, self.marker_size, self.intrinsic_mat, self.distortion
-                )
-            else:
-                rvecs, tvecs = cv2.aruco.estimatePoseSingleMarkers(
-                    corners, self.marker_size, self.intrinsic_mat, self.distortion
-                )
+            s = self.marker_size
+            obj_pts = np.array([[-s/2, s/2, 0], [s/2, s/2, 0],
+                                [s/2, -s/2, 0], [-s/2, -s/2, 0]], dtype=np.float32)
+            rvecs = []
+            tvecs = []
+            for corner in corners:
+                _, rvec, tvec = cv2.solvePnP(
+                    obj_pts, corner[0], self.intrinsic_mat, self.distortion,
+                    False, cv2.SOLVEPNP_IPPE_SQUARE)
+                rvecs.append(rvec.reshape(1, 3))
+                tvecs.append(tvec.reshape(1, 3))
+
             for i, marker_id in enumerate(marker_ids):
                 pose = Pose()
                 pose.position.x = tvecs[i][0][0]
@@ -207,6 +254,49 @@ class ArucoNode(rclpy.node.Node):
 
             self.poses_pub.publish(pose_array)
             self.markers_pub.publish(markers)
+
+            self._detect_count += 1
+            if self._detect_count % 10 == 1:
+                for i, mid in enumerate(marker_ids):
+                    d = np.linalg.norm(tvecs[i][0])
+                    x, y, z = tvecs[i][0]
+                    self.get_logger().info(
+                        f'ID:{mid[0]}  dist:{d:.2f}m  xyz:({x:.3f}, {y:.3f}, {z:.3f})'
+                    )
+
+            # Draw detections on debug image
+            cv2.aruco.drawDetectedMarkers(cv_color, corners, marker_ids)
+            for i in range(len(marker_ids)):
+                cv2.drawFrameAxes(
+                    cv_color, self.intrinsic_mat, self.distortion,
+                    rvecs[i], tvecs[i], self.marker_size * 0.5
+                )
+                # Label with ID and distance
+                c = corners[i][0]
+                cx, cy = int(c[:, 0].mean()), int(c[:, 1].min()) - 10
+                dist = np.linalg.norm(tvecs[i][0])
+                cv2.putText(
+                    cv_color, f"ID:{marker_ids[i][0]} d:{dist:.2f}m",
+                    (cx - 60, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (0, 255, 0), 2,
+                )
+
+            # Save snapshot of annotated frame
+            if self._snapshot_dir:
+                stamp = img_msg.header.stamp
+                ids_str = '_'.join(str(m[0]) for m in marker_ids)
+                fname = f'{stamp.sec}_{stamp.nanosec:09d}_ids{ids_str}.jpg'
+                path = os.path.join(self._snapshot_dir, fname)
+                cv2.imwrite(path, cv_color)
+                self._snapshot_count += 1
+                if self._snapshot_count % 10 == 1:
+                    self.get_logger().info(
+                        f'Snapshot #{self._snapshot_count} saved: {fname}')
+
+        # Always publish debug image (with or without detections)
+        debug_msg = self.bridge.cv2_to_imgmsg(cv_color, encoding="bgr8")
+        debug_msg.header = img_msg.header
+        self.debug_image_pub.publish(debug_msg)
 
 
 def main():
